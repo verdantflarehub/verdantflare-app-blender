@@ -278,6 +278,31 @@ TOOLS: dict[str, Tool] = {
             "save_as_project_main": _json_property("boolean", "Whether to also save as project/main.blend."),
         }, ("asset_id",),
     ),
+    "scene.export_camera_depth_priors": Tool(
+        "scene.export_camera_depth_priors",
+        "Export standardized GLTF Y-up camera priors (priors.json + EXR depth/normal paths) under exports/ with quota checks.",
+        "scene.export_camera_depth_priors",
+        False,
+        {
+            "output_subdir": _json_property("string", "Destination subdirectory under exports/ (e.g. exports/world-priors)."),
+            "cameras": {"type": "array", "items": {"type": "string"}, "description": "Optional camera names to export; omit for all scene cameras."},
+            "width": _json_property("integer", "Output image width in pixels [64, 4096]."),
+            "height": _json_property("integer", "Output image height in pixels [64, 4096]."),
+        },
+        ("output_subdir",),
+    ),
+    "scene.analyze_blindspots": Tool(
+        "scene.analyze_blindspots",
+        "Analyze visible surface coverage ratio and output recommended fill-in cameras for uncovered blindspots.",
+        "scene.analyze_blindspots",
+        False,
+        {
+            "coverage_threshold": _json_property("number", "Minimum visible-area coverage ratio (default 0.60)."),
+            "bounds_min": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            "bounds_max": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+        },
+        (),
+    ),
     "job.get": Tool(
         "job.get", "Read the state of an instance job.", "job.get", False,
         {"job_id": _json_property("string", "Instance job ID.")}, ("job_id",),

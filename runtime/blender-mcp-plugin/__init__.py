@@ -35,6 +35,9 @@ _DRAIN = _drain.Journal()
 _inspect_spec = importlib.util.spec_from_file_location("blender_scene_inspect", Path(__file__).parents[1] / "scene_inspect.py")
 _scene_inspect = importlib.util.module_from_spec(_inspect_spec)
 _inspect_spec.loader.exec_module(_scene_inspect)
+_priors_spec = importlib.util.spec_from_file_location("blender_world_priors", Path(__file__).parents[1] / "world_priors.py")
+_world_priors = importlib.util.module_from_spec(_priors_spec)
+_priors_spec.loader.exec_module(_world_priors)
 
 
 bl_info = {
@@ -491,7 +494,13 @@ def _execute(request: dict[str, Any]) -> dict[str, Any]:
                 size=path.stat().st_size,
                 scene={"name": bpy.context.scene.name, "filepath": str(Path(bpy.data.filepath).name)},
             )
+        if op == "scene.export_camera_depth_priors":
+            return _ok(**_world_priors.export_camera_depth_priors_bpy(bpy, _WORKSPACE, args))
+        if op == "scene.analyze_blindspots":
+            return _ok(**_world_priors.analyze_blindspots_bpy(bpy, args))
         return _error("POLICY_DENIED", "operation is not in the adapter allowlist")
+    except _world_priors.PriorBundleError as exc:
+        return _error(exc.code, str(exc))
     except _drain.DrainError as exc:
         return _error(str(exc), 'Instance drain could not be confirmed.')
     except KeyError as exc:

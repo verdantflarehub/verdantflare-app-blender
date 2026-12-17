@@ -427,6 +427,24 @@ class Application:
             saved_stop = self.directory.stop_receipt(stopped['id']).get('saved',{})
             if saved_stop.get('saved_at','') > (save['last_saved_at'] or ''):
                 save.update(revision_id=saved_stop.get('revision_id'),last_saved_at=saved_stop['saved_at'])
+        observation = self.management.observation(item)
+        workspace_phase = 'unverified'
+        checked = None
+        if record['source'] == 'declared' and status == 'unknown':
+            reason = 'EXTERNAL_UNAVAILABLE'
+        elif record['state'] == 'stopped' and record['evidence'].get('interrupted'):
+            reason = 'UNEXPECTED_EXIT'
+        if observation and 0 <= now - observation['observed'] <= 45:
+            checked = datetime.fromtimestamp(observation['observed'], timezone.utc).isoformat()
+            phase = observation['phase']
+            workspace_phase = phase if phase in ('conflict', 'unavailable') else 'bound'
+            if status == 'unknown' and workspace_phase == 'bound':
+                reason = 'WORKER_NOT_READY' if observation['phase'] == 'present' else 'VERIFYING_EXIT'
+        if status == 'stopped' and self.management.observe_enabled and item['id'] in self.management.writeback and workspace_phase != 'bound':
+            actions = ['view']
+            lifecycle_available = False
+            if workspace_phase != 'conflict':
+                workspace_phase = 'unavailable'
         def unavailable(scope):
             return {"value": None, "request": None, "limit": None, "sampled_at": None,
                     "quality": "unavailable", "scope": scope, "reason": "RESOURCE_BINDING_UNAVAILABLE"}
@@ -434,6 +452,7 @@ class Application:
             "project_id": item["project_id"], "project_name": item["project"].get("manifest", {}).get("name") or None,
             "access": item["grants"][subject], "can_manage": subject in item.get("managers", []), "mcp_path": "/mcp/" + alias,
             "status": status, "status_reason": reason, "observed_at": observed_at,
+            "workspace_phase": workspace_phase, "runtime_checked_at": checked,
             "status_source": "instance_ledger" if record["source"] == "dynamic" and status != "running" else "worker_scene_probe",
             "state_version": item["_directory"]["version"], "management_state": item["_directory"]["state"],
             "management_operation_id": item["_directory"]["operation_id"],

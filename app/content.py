@@ -53,7 +53,7 @@ class Client:
             headers.update({"Content-Length": str(size), "Content-Type": "application/octet-stream"})
         try:
             request = urllib.request.Request(self.origin + path, method=method, data=data, headers=headers)
-            with self.opener.open(request, timeout=240) as response:
+            with self.opener.open(request, timeout=5 if path == '/runtime/instances/reconcile' else 240) as response:
                 raw = response.read((8 << 20) + 1)
                 if len(raw) > 8 << 20:
                     raise ValueError()

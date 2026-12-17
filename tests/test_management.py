@@ -185,6 +185,67 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(result['state'],'running')
         self.assertEqual(self.start_calls,[])
 
+    def test_observe_failure_and_rollback(self):
+        alias, _, _ = self.start_ready()
+        for _ in range(4):
+            self.tick()
+        item = self.application.instances()[alias]
+        manager = self.application.management
+        manager.observe_enabled = True
+        manager.writeback.add(item['id'])
+        calls = []
+        def obsolete(subject, org, method, path, value):
+            calls.append(value['kind'])
+            return {}
+        self.application.content.request = obsolete
+        manager.scan_once()
+        manager.scan_once()
+        self.assertEqual(calls, ['observe'])
+        self.assertEqual(manager.observation(item)['phase'], 'unavailable')
+        self.assertEqual(self.application.instances()[alias]['_directory']['state'], 'running')
+        manager.observe_enabled = False
+        manager.retry.clear()
+        manager.scan_once()
+        self.assertIsNone(manager.observation(item))
+        self.assertEqual(calls, ['observe'])
+
+    def test_reconcile_requires_evidence_and_explicit_target(self):
+        alias, _, _ = self.start_ready()
+        for _ in range(4):
+            self.tick()
+        item = self.application.instances()[alias]
+        self.assertEqual(item['_directory']['state'], 'running')
+        manager = self.application.management
+        manager.observe_enabled = True
+        original = self.application.content.request
+        volume, binding = item['runtime_binding'], item['execution_binding']
+        calls = []
+        stop = app.content.uuid7()
+        def request(subject, org, method, path, value):
+            if path != '/runtime/instances/reconcile':
+                return original(subject, org, method, path, value)
+            calls.append(value['kind'])
+            result = {k:volume[k] for k in ('pvc_uid','pv_uid','node_name')}
+            result.update({k:binding['worker'][k] for k in ('pod_uid','service_uid')})
+            result.update(instance_id=item['id'],start_operation_id=binding['start_operation_id'],
+                          source={k:binding['proof']['startup'][k] for k in ('source_revision_id','sha256','size','empty')},
+                          phase='exited' if value['kind']=='observe' else 'released',stop_operation_id=stop)
+            return result
+        self.application.content.request = request
+        manager.reconcile_one(item)
+        self.assertEqual(calls, ['observe'])
+        self.assertEqual(manager.observation(item)['phase'], 'exited')
+        manager.writeback.add(item['id'])
+        manager.reconcile_one(item)
+        manager.reconcile_one(item)
+        self.assertEqual(calls, ['observe','observe','settle'])
+        current = self.application.instances()[alias]
+        self.assertEqual(current['_directory']['state'], 'stopped')
+        self.assertEqual(current['runtime_binding'], volume)
+        self.assertEqual(current['_directory']['evidence']['stop_operation_id'], stop)
+        self.restart()
+        self.assertEqual(self.application.instances()[alias]['_directory']['state'], 'stopped')
+
     def test_start_persistent_recovery_and_loaded_proof_only(self):
         alias, request, started = self.start_ready()
         self.tick(); self.tick()

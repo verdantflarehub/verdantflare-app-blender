@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 from pathlib import Path
 import re
@@ -50,6 +52,9 @@ class Coordinator:
         self.errors, self.enabled = errors + (ManagementError,), enabled
         self.stop_event = threading.Event()
         self.thread = None
+        self.observe_enabled = os.getenv('BLENDER_OBSERVE_INSTANCES') == 'true'
+        self.writeback = set(os.getenv('BLENDER_RECONCILE_IDS', '').split(',')) - {''}
+        self.retry = {}
         self.stopping = _stopping.Stopping(self,ManagementError,identity,KEY)
 
     def stop_instance(self, subject, org, alias, request):
@@ -92,9 +97,11 @@ class Coordinator:
                         self.app.directory.last_command(item['id'],'stop') or self.app.directory.last_command(item['id'],'create'))
             orphan_candidate = (starting and previous and previous['id'] == record['operation_id']
                                 and previous['state'] == 'running' and time.time() - previous['created'] >= 600)
+            if not starting and self.observe_enabled and item['id'] in self.writeback:
+                self.check_workspace(item, subject)
             if not orphan_candidate and (starting or not previous or previous['state'] != 'completed' or previous['phase'] != 'stopped'):
                 raise ManagementError('OPERATION_CONFLICT',409)
-            payload = {'request':request,'station_id':options['station_id'],'workspace':workspace,'previous_operation_id':previous['id']}
+            payload = {'request':request,'station_id':options['station_id'],'workspace':workspace,'previous_operation_id':record['evidence'].get('stop_operation_id', previous['id'])}
             if orphan_candidate:
                 # Runtime must atomically fence the original start and verify no Pod.
                 # This only admits a reconciliation command, not a completed stop.
@@ -247,7 +254,11 @@ class Coordinator:
             source = {'source_revision_id': original['request']['source_revision_id'], 'sha256': original['source_sha256'],
                       'size': original['source_size'], 'empty': original['file'] is None}
             recovering = item['_directory']['state'] == 'running'
+            if not recovering and self.observe_enabled and item['id'] in self.writeback:
+                self.check_workspace(item, subject)
             stopped = self.app.directory.last_command(item['id'], 'stop')
+            if recovering and item['id'] in self.writeback and self.observe_enabled:
+                raise ManagementError('INSTANCE_BUSY', 409)
             if recovering:
                 execution = item.get('execution_binding', {})
                 previous = self.app.directory.last_command(item['id'], 'start')
@@ -278,6 +289,8 @@ class Coordinator:
                         or set(source) != {'source_revision_id','sha256','size','empty'}
                         or any(execution['proof']['startup'].get(k) != v for k, v in source.items())):
                     raise ManagementError('WORKSPACE_BINDING_CONFLICT', 409)
+            elif item['_directory']['evidence'].get('interrupted'):
+                source = item['_directory']['evidence']['source']
             elif stopped:
                 if stopped['state'] != 'completed' or stopped['phase'] != 'stopped':
                     raise ManagementError('OPERATION_CONFLICT', 409)
@@ -524,6 +537,145 @@ class Coordinator:
             binding.update(endpoint=observed['control_endpoint'], file_endpoint=observed['file_endpoint'], gui_endpoint=observed['gui_endpoint'])
         return binding
 
+    def observation(self, item):
+        record = item['_directory']
+        if not self.observe_enabled or record['source'] != 'dynamic':
+            return None
+        with self.app.store.transaction() as db:
+            row = db.execute('SELECT * FROM instance_observations WHERE instance=? AND version=?',
+                             (item['id'], record['version'])).fetchone()
+        return dict(row) if row else None
+
+    def check_workspace(self, item, subject):
+        """A stopped volume must still belong to the exact create/stop receipt."""
+        volume = item['runtime_binding']
+        record = item['_directory']
+        last = self.app.directory.last_command(item['id'], 'stop')
+        operation = record['evidence'].get('stop_operation_id') or (
+            last['id'] if last else volume['create_operation_id'])
+        req = dict(instance_id=item['id'], organization_id=item['organization_id'],
+                   user_id=subject, station_id=volume['station_id'], project_id=item['project_id'],
+                   start_operation_id=operation, kind='workspace')
+        result = self.app.content.request(subject, item['organization_id'], 'POST',
+                                          '/runtime/instances/reconcile', req)
+        if (not isinstance(result, dict) or result.get('phase') != 'bound'
+                or result.get('start_operation_id') != operation
+                or any(result.get(k) != volume[k] for k in ('instance_id','pvc_uid','pv_uid','node_name'))):
+            raise ManagementError('WORKSPACE_BINDING_CONFLICT', 409)
+
+    def reconcile_one(self, item):
+        instance = item['id']
+        record = item['_directory']
+        if (record['source'] != 'dynamic' or record['operation_id']
+                or not isinstance(item.get('runtime_binding'), dict)):
+            return
+        if record['state'] == 'stopped':
+            created = self.app.directory.last_command(instance, 'create')
+            if not created:
+                return
+            self.authorize(created)
+            self.check_workspace(item, created['subject'])
+            self.record_check(item, 'bound')
+            return
+        if record['state'] != 'running':
+            return
+        command = self.app.directory.last_command(instance, 'start')
+        binding = item.get('execution_binding')
+        if not isinstance(binding, dict):
+            return
+        if not command or command['state'] != 'completed' or command['id'] != binding['start_operation_id']:
+            return
+        subject, org = command['subject'], command['org']
+        _, current = self.authorize(command)
+        if current['_directory']['version'] != record['version']:
+            return
+        volume, worker = item['runtime_binding'], binding['worker']
+        request = dict(instance_id=instance, start_operation_id=command['id'], station_id=volume['station_id'],
+                       user_id=subject, organization_id=org, project_id=item['project_id'])
+        expected = {k: volume[k] for k in ('pvc_uid','pv_uid','node_name')}
+        expected.update(instance_id=instance, start_operation_id=command['id'],
+                        pod_uid=worker['pod_uid'], service_uid=worker['service_uid'])
+        source = {k: binding['proof']['startup'][k] for k in ('source_revision_id','sha256','size','empty')}
+
+        def probe(kind):
+            result = self.app.content.request(subject, org, 'POST', '/runtime/instances/reconcile',
+                                              dict(request, kind=kind))
+            if (not isinstance(result, dict) or any(result.get(k) != v for k,v in expected.items())
+                    or result.get('source') != source
+                    or result.get('phase') not in ('checking','present','exited','removing','released')):
+                raise ManagementError('RUNTIME_RESPONSE_INVALID', 502)
+            if result['phase'] == 'released':
+                if not identity(result.get('stop_operation_id')):
+                    raise ManagementError('RUNTIME_RESPONSE_INVALID', 502)
+                receipt.update(stop_operation_id=result['stop_operation_id'])
+            return result['phase']
+
+        receipt = {}
+        phase = probe('observe')
+        with self.app.lock(instance):
+            _, current = self.authorize(command)
+            if current['_directory']['version'] != record['version']:
+                return
+            apply = instance in self.writeback and phase in ('exited', 'released')
+            if apply:
+                with self.app.store.transaction() as db:
+                    busy = db.execute("SELECT 1 FROM sessions WHERE instance=? AND expires>? AND mode IN ('edit','gui')",
+                                      (instance,time.time())).fetchone()
+                    saving = db.execute("SELECT 1 FROM operations o JOIN saves s ON s.operation=o.id WHERE o.instance=? AND o.state IN ('running','unknown','retryable')", (instance,)).fetchone()
+                if busy or saving:
+                    apply = False
+                else:
+                    self.app.content.open(subject, org, item['project_id'], require_write=True)
+                    if phase == 'exited':
+                        phase = probe('settle')
+            final = apply and phase == 'released'
+            with self.app.store.transaction() as db:
+                now = time.time()
+                version = record['version']
+                if final:
+                    evidence = json.dumps(dict(interrupted=True, source=source, start_operation_id=command['id'], **receipt))
+                    changed = db.execute("UPDATE instance_directory SET state='stopped',version=version+1,evidence=?,updated=? WHERE id=? AND version=? AND state='running' AND operation IS NULL AND enabled=1",
+                                         (evidence,now,instance,version))
+                    if changed.rowcount != 1:
+                        return
+                    version += 1
+                    db.execute('DELETE FROM sessions WHERE instance=?', (instance,))
+                    db.execute("INSERT INTO instance_events(instance,operation,phase,state,details,created) VALUES (?,?,'interrupted','stopped',?,?)",
+                               (instance,command['id'],evidence,now))
+                db.execute('INSERT OR REPLACE INTO instance_observations VALUES (?,?,?,?,?,?)',
+                           (instance, version, command['id'], 'stopped' if final else 'running', phase, now))
+
+    def record_check(self, item, phase):
+        record = item['_directory']
+        start = (item.get('execution_binding') or {}).get('start_operation_id', '')
+        with self.app.store.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO instance_observations SELECT id, version, ?, state, ?, ? "
+                       "FROM instance_directory WHERE id=? AND version=? AND operation IS NULL",
+                       (start,phase,time.time(),item['id'],record['version']))
+
+    def scan_once(self):
+        if not self.enabled or not self.observe_enabled:
+            return
+
+        def check(item):
+            if self.stop_event.is_set():
+                return
+            instance = item['id']
+            due, delay = self.retry.get(instance, (0, 0))
+            if time.monotonic() < due:
+                return
+            try:
+                self.reconcile_one(item)
+                self.retry.pop(instance, None)
+            except self.errors as exc:
+                phase = 'conflict' if getattr(exc, 'code', '') == 'WORKSPACE_BINDING_CONFLICT' else 'unavailable'
+                self.record_check(item, phase)
+                delay = min(60, delay * 2 or 15)
+                self.retry[instance] = (time.monotonic() + delay, delay)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(check, self.app.instances().values()))
+
     def recover_once(self):
         for command in self.app.directory.pending():
             if self.stop_event.is_set():
@@ -547,3 +699,14 @@ class Coordinator:
                 self.stop_event.wait(2)
         self.thread = threading.Thread(target=run, name='blender-management', daemon=True)
         self.thread.start()
+        if self.observe_enabled:
+            def monitor():
+                while not self.stop_event.is_set():
+                    try:
+                        started = time.monotonic()
+                        self.scan_once()
+                    except self.errors:
+                        pass
+                    self.stop_event.wait(max(1, 15 - (time.monotonic() - started)))
+            self.monitor = threading.Thread(target=monitor, name='blender-observe', daemon=True)
+            self.monitor.start()

@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS instance_commands (
   created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(org,subject,key));
 CREATE UNIQUE INDEX IF NOT EXISTS instance_one_active_command
   ON instance_commands(instance) WHERE state='running';
+CREATE TABLE IF NOT EXISTS instance_observations (
+  instance TEXT PRIMARY KEY, version INTEGER NOT NULL, start_id TEXT NOT NULL,
+  desired TEXT NOT NULL, phase TEXT NOT NULL, observed REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS instance_events (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT, instance TEXT NOT NULL,
   operation TEXT NOT NULL, phase TEXT NOT NULL, state TEXT NOT NULL,

@@ -84,7 +84,8 @@ management_spec.loader.exec_module(management)
 
 
 class Error(Exception):
-    def __init__(self, code, status=400):
+    def __init__(self, code, status=400, *, field=None):
+        self.field = field
         self.code, self.status = code, status
         super().__init__(code)
 
@@ -110,6 +111,42 @@ def endpoint(value):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+def reject_controls(args):
+    for key in args:
+        if key.replace("_", "").lower() in {"budget", "budgetlimit", "budgetunit", "priceceiling", "maxcost", "costlimit", "maxprice", "points", "platformpoints", "quoteid"}:
+            raise Error("unsupported_parameter", field=key)
+
+
+def validate_quote(value, schema, field):
+    types = schema.get("type")
+    actual = {dict: "object", list: "array", str: "string", int: "integer", float: "number", bool: "boolean", type(None): "null"}.get(type(value))
+    allowed = types if isinstance(types, list) else [types]
+    if types and actual not in allowed and not (actual == "integer" and "number" in allowed):
+        raise Error("invalid_argument", field=field)
+    if "enum" in schema and value not in schema["enum"]:
+        raise Error("invalid_argument", field=field)
+    if actual == "object":
+        props = schema.get("properties", {})
+        for key in schema.get("required", []):
+            if key not in value:
+                raise Error("invalid_argument", field=field + "." + key)
+        for key, child in value.items():
+            if key not in props and schema.get("additionalProperties") is False:
+                raise Error("invalid_argument", field=field + "." + key)
+            validate_quote(child, props.get(key, {}), field + "." + key)
+    elif actual == "array":
+        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
+            raise Error("invalid_argument", field=field)
+        for i, child in enumerate(value):
+            validate_quote(child, schema.get("items", {}), f"{field}.{i}")
+    elif actual == "string":
+        if not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", len(value)):
+            raise Error("invalid_argument", field=field)
+    elif actual in {"integer", "number"}:
+        if not schema.get("minimum", value) <= value <= schema.get("maximum", value):
+            raise Error("invalid_argument", field=field)
 
 
 class Store:
@@ -170,7 +207,7 @@ class Application:
             (Error, content.ContentError, creation.CreationError, directory.Fault, sqlite3.Error, OSError, ValueError, KeyError, TypeError),
             enabled=os.environ.get('BLENDER_INSTANCE_MANAGEMENT') == 'true')
 
-    def instances(self):
+    def instances(self, *, readonly=False):
         try:
             cfg = json.loads(self.config.read_text(encoding="utf-8"))["instances"]
             if not isinstance(cfg, dict):
@@ -198,6 +235,8 @@ class Application:
                     raise ValueError()
                 if not re.fullmatch(r"BLENDER_WORKER_[A-Z0-9_]+", item["token_env"]) or not os.environ.get(item["token_env"]):
                     raise ValueError()
+            if readonly:
+                return self.directory.readonly_entries(cfg)
             self.directory.sync_declared(cfg)
             return self.directory.entries()
         except directory.Fault as exc:
@@ -205,8 +244,8 @@ class Application:
         except (OSError, ValueError, KeyError, TypeError):
             raise Error("INSTANCE_CONFIGURATION_UNAVAILABLE", 503) from None
 
-    def authorize(self, alias, subject, org):
-        item = self.instances().get(alias)
+    def authorize(self, alias, subject, org, *, readonly=False):
+        item = self.instances(readonly=readonly).get(alias)
         if item is None or item["organization_id"] != org or subject not in item["grants"]:
             raise Error("INSTANCE_NOT_FOUND", 404)
         try:
@@ -619,10 +658,99 @@ class Application:
             ),
         ]:
             out.append({"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False}})
+        out.append({"name": "blender.budget", "description": "Quote a tool on this authorized instance without starting a session or worker.",
+                    "inputSchema": {"type": "object", "additionalProperties": False, "required": ["tool", "arguments"],
+                                    "properties": {"tool": {"type": "string", "enum": [t["name"] for t in out]},
+                                                   "arguments": {"type": "object"}}}})
         return out
 
+    def quote(self, item, alias, subject, org, envelope):
+        if set(envelope) != {"tool", "arguments"} or not isinstance(envelope["arguments"], dict):
+            raise Error("invalid_argument")
+        name, args = envelope["tool"], envelope["arguments"]
+        schema = next((t["inputSchema"] for t in self.descriptors() if t["name"] == name and name != "blender.budget"), None)
+        if schema is None:
+            raise Error("tool_not_found", 404)
+        reject_controls(args)
+        if name not in {"operation.get", "session.close"}:
+            self.edit_admission(item)
+        optional = {"idempotency_key"}
+        if name != "session.close":
+            optional.add("editing_session_id")
+        validate_quote(args, dict(schema, required=[k for k in schema["required"] if k not in optional]), "arguments")
+        writing = "idempotency_key" in schema["required"] or (name == "session.open" and args["mode"] == "edit")
+        if writing and item["grants"][subject] != "edit":
+            raise Error("READ_ONLY", 403)
+        if name == "session.open" and args["project_id"] != item["project_id"]:
+            raise Error("PROJECT_OR_MODE_DENIED", 403)
+        with self.store.lock:
+            db = self.store.db
+            if "editing_session_id" in args:
+                row = db.execute("SELECT mode FROM sessions WHERE id=? AND subject=? AND org=? AND instance=? AND project=? AND expires>?",
+                                 (args["editing_session_id"], subject, org, item["id"], item["project_id"], time.time())).fetchone()
+                if not row or (writing and name != "instance.release_gpu" and row["mode"] != "edit"):
+                    raise Error("EDITING_SESSION_INVALID", 403)
+                if name == "session.close" and row["mode"] == "gui":
+                    raise Error("GUI_RELEASE_REQUIRED", 409)
+            for key in ("operation_id", "batch_operation_id"):
+                if key in args and not db.execute("SELECT 1 FROM operations WHERE id=? AND subject=? AND instance=?",
+                                                  (args[key], subject, item["id"])).fetchone():
+                    raise Error("OPERATION_NOT_FOUND", 404)
+        basis = {"instance_alias": alias, "operation": name, "count": 1}
+        try:
+            if name == "script.run_project":
+                source = args.get("source_project_id", item["project_id"])
+                revision = args.get("revision_id")
+                path = args["script_path"]
+                if (not valid_id(source) or revision is not None and not valid_id(revision)
+                        or not SCRIPT_PATH_RE.fullmatch(path) or ".." in Path(path).parts
+                        or not SUBDIR_RE.fullmatch(args["output_subdir"])
+                        or "load_blend_as_active" in args and ("scene_version" not in args or not BLEND_NAME_RE.fullmatch(args["load_blend_as_active"]))):
+                    raise Error("invalid_argument")
+                doc = self.content.open(subject, org, source, revision=revision)
+                if sum(f.get("path") == path for f in doc.get("manifest", {}).get("files", [])) != 1:
+                    raise Error("SCRIPT_NOT_FOUND_IN_PROJECT", 404)
+                basis["timeout_seconds"] = args.get("timeout_seconds", 300)
+            elif name == "project.export_assets":
+                target = args.get("target_project_id", item["project_id"])
+                if not valid_id(target) or len(args.get("commit_message", "")) > 500:
+                    raise Error("invalid_argument")
+                seen = set()
+                for entry in args["files"]:
+                    path, asset = entry["project_path"], entry["asset_id"]
+                    if (not EXPORT_ASSET_RE.fullmatch(asset) or not PROJECT_PATH_RE.fullmatch(path)
+                            or ".." in Path(asset).parts or ".." in Path(path).parts or path in seen):
+                        raise Error("invalid_argument")
+                    seen.add(path)
+                if "provenance_path" in args:
+                    path = args["provenance_path"]
+                    if not PROJECT_PATH_RE.fullmatch(path) or not path.endswith(".json") or ".." in Path(path).parts or path in seen:
+                        raise Error("invalid_argument")
+                    seen.add(path)
+                self.content.open(subject, org, target, require_write=True)
+                basis["output_count"] = len(seen)
+            elif name == "scene.export_camera_depth_priors":
+                width, height = args.get("width", 1280), args.get("height", 720)
+                if not (64 <= width <= 4096 and 64 <= height <= 4096):
+                    raise Error("invalid_argument")
+                basis.update(width=width, height=height, camera_count=len(args.get("cameras", [])) or None)
+            elif name in {"asset.export", "project.save", "scene.checkpoint", "scene.save"}:
+                basis["output_count"] = 1
+        except content.ContentError as exc:
+            raise Error(exc.code, exc.status) from None
+        # Only these two operations are guaranteed to stay in the local ledger.
+        local = name in {"operation.get", "session.close"}
+        return {"tool": name, "estimated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "basis": basis, "status": "free" if local else "unknown", "points": None,
+                "items": [] if local else [{"source": "blender", "unit": None, "amount": None}],
+                "reason": None if local else "Worker usage and native rate are not known before execution."}
+
     def call(self, alias, subject, org, name, args):
-        item = self.authorize(alias, subject, org)
+        item = self.authorize(alias, subject, org, readonly=True)
+        if isinstance(args, dict):
+            reject_controls(args)
+            if name == "blender.budget":
+                return self.quote(item, alias, subject, org, args)
         schema = next((x["inputSchema"] for x in self.descriptors() if x["name"] == name), None)
         if schema is None or not isinstance(args, dict) or set(args) - set(schema["properties"]) or any(x not in args for x in schema["required"]):
             raise Error("INVALID_TOOL_ARGUMENTS")
@@ -1630,7 +1758,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not self.path.startswith("/internal/mcp/"):
                 raise Error("NOT_FOUND", 404)
             alias = self.path.removeprefix("/internal/mcp/")
-            self.server.app.authorize(alias, subject, org)
+            self.server.app.authorize(alias, subject, org, readonly=True)
             if self.headers.get("Mcp-Session-Id"):
                 raise Error("STATELESS_TRANSPORT_NO_SESSION_HEADER")
             if self.headers.get("MCP-Protocol-Version", PROTOCOL) not in {PROTOCOL, "2025-03-26", "2024-11-05"}:
@@ -1673,7 +1801,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     failed = value.get("state") in {"unknown", "retryable", "failed"} or (value.get("state") == "running" and not value.get("async"))
                 except Error as exc:
                     value, failed = {"code": exc.code}, True
+                    if exc.field:
+                        value["field"] = exc.field
                 result = {"content": [{"type": "text", "text": encode(value)}], "isError": failed}
+                if params.get("name") == "blender.budget":
+                    result["structuredContent"] = value
             else:
                 return self.reply(200, {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}})
             self.reply(200, {"jsonrpc": "2.0", "id": request_id, "result": result})

@@ -219,6 +219,45 @@ class ApplicationTests(unittest.TestCase):
         self.instances["blenderA"].update(gui_endpoint=self.instances["blenderA"]["endpoint"], gui_auth_env="BLENDER_GUI_TEST")
         self.save_config()
 
+    def test_readonly_budget(self):
+        def quote(name, args, **kwargs):
+            return self.call("blender.budget", {"tool": name, "arguments": args}, **kwargs)
+
+        self.content.files = [{"path": "blender/scripts/example.py"}]
+        db = self.application.store.db
+        before = db.total_changes
+        with patch.object(self.application, "worker", side_effect=AssertionError("worker called")):
+            status, response = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "blender.budget", "arguments": {"tool": "scene.get", "arguments": {}}}})
+            self.assertEqual(status, 200)
+            self.assertEqual(response["result"]["structuredContent"]["tool"], "scene.get")
+            self.assertEqual(quote("session.open", {"project_id": self.project, "mode": "edit"})["status"], "unknown")
+            self.assertIsNone(quote("scene.get", {})["points"])
+            script = {"script_path": "blender/scripts/example.py", "output_subdir": "sample"}
+            q = quote("script.run_project", script)
+            self.assertEqual(q["status"], "unknown")
+            self.assertIsNone(q["items"][0]["amount"])
+            self.assertNotIn("example.py", json.dumps(q))
+            files = [{"asset_id": "exports/a.png", "project_path": "a.png"}]
+            self.assertEqual(quote("project.export_assets", {"files": files})["basis"]["output_count"], 1)
+            self.assertEqual(quote("scene.export_camera_depth_priors", {"output_subdir": "test", "width": 640})["basis"]["width"], 640)
+            with self.assertRaisesRegex(app.Error, "READ_ONLY"):
+                quote("script.run_project", script, subject=self.viewer)
+            with self.assertRaisesRegex(app.Error, "EDITING_SESSION_INVALID"):
+                quote("scene.get", {"editing_session_id": "other"})
+            with self.assertRaisesRegex(app.Error, "unsupported_parameter"):
+                self.call("session.open", {"budget_limit": None})
+            with self.assertRaisesRegex(app.Error, "unsupported_parameter"):
+                quote("scene.get", {"price_ceiling": 1})
+            with self.assertRaisesRegex(app.Error, "tool_not_found"):
+                quote("blender.budget", {})
+            with self.assertRaisesRegex(app.Error, "invalid_argument"):
+                quote("project.export_assets", {"files": []})
+            self.content.write_denied_projects.add(self.project)
+            with self.assertRaisesRegex(app.Error, "PERMISSION_DENIED"):
+                quote("project.export_assets", {"files": files})
+        self.assertEqual(db.total_changes, before)
+
     def test_instance_management_is_read_only_and_defaults_unknown_resources(self):
         self.gui_config()
         response = self.application.instance_views(self.subject, self.org)

@@ -84,6 +84,32 @@ class Directory:
                                (config["id"], alias, config["organization_id"], config["project_id"], "declared", 1,
                                 encode(config), "unknown", 1, None, "{}", now, now))
 
+    def readonly_entries(self, declared):
+        """Evaluate the current grants without persisting a directory refresh."""
+        with self.store.lock:
+            rows = self.store.db.execute("SELECT * FROM instance_directory").fetchall()
+        by_alias = {r["alias"]: r for r in rows}
+        by_id = {r["id"]: r for r in rows}
+        result = {r["alias"]: self.entry(r) for r in rows
+                  if r["source"] == "dynamic" and r["enabled"] and r["state"] != "deleted"}
+        for alias, config in declared.items():
+            row = by_alias.get(alias) or by_id.get(config["id"])
+            if row:
+                if (row["id"], row["alias"], row["org"], row["project"], row["source"]) != (
+                        config["id"], alias, config["organization_id"], config["project_id"], "declared"):
+                    raise Fault("INSTANCE_IDENTITY_CONFLICT")
+                if row["state"] == "deleted":
+                    continue
+                previous = self.entry(row)
+                if row["operation"] and any(previous.get(k) != config.get(k) for k in (
+                        "endpoint", "file_endpoint", "gui_endpoint", "token_env", "gui_auth_env")):
+                    raise Fault("INSTANCE_CONFIGURATION_BUSY")
+                record = previous["_directory"]
+            else:
+                record = {"source": "declared", "state": "unknown", "operation_id": None}
+            result[alias] = dict(config, _directory=record)
+        return result
+
     def entries(self):
         with self.store.transaction() as db:
             rows = db.execute("SELECT * FROM instance_directory WHERE enabled=1 AND state!='deleted' ORDER BY created,alias").fetchall()

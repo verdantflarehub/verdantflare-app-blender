@@ -17,7 +17,7 @@ import importlib.util
 import json
 import mimetypes
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import sqlite3
@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "0.1.20"
+VERSION = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
 PROTOCOL = "2025-06-18"
 LEASE_TTL_SECONDS = 1800
 GUI_LEASE_TTL_SECONDS = 60
@@ -115,7 +115,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def reject_controls(args):
     for key in args:
-        if key.replace("_", "").lower() in {"budget", "budgetlimit", "budgetunit", "priceceiling", "maxcost", "costlimit", "maxprice", "points", "platformpoints", "quoteid"}:
+        if key.replace("_", "").lower() in {"budget", "budgetlimit", "budgetunit", "budgetpercall", "totalbudget", "priceceiling", "maxcost", "costlimit", "maxprice", "points", "platformpoints", "quoteid"}:
             raise Error("unsupported_parameter", field=key)
 
 
@@ -730,10 +730,18 @@ class Application:
                 self.content.open(subject, org, target, require_write=True)
                 basis["output_count"] = len(seen)
             elif name == "scene.export_camera_depth_priors":
-                width, height = args.get("width", 1280), args.get("height", 720)
-                if not (64 <= width <= 4096 and 64 <= height <= 4096):
-                    raise Error("invalid_argument")
-                basis.update(width=width, height=height, camera_count=len(args.get("cameras", [])) or None)
+                # Match the worker's lexical checks without accessing its workspace.
+                output = args["output_subdir"]
+                parts = PurePosixPath(output).parts
+                if not parts or parts[0] != "exports" or ".." in parts or "\\" in output or "\x00" in output:
+                    raise Error("invalid_argument", field="arguments.output_subdir")
+                for axis, default in (("width", 1280), ("height", 720)):
+                    size = args.get(axis, default)
+                    if not 64 <= size <= 4096:
+                        raise Error("invalid_argument", field="arguments." + axis)
+                    basis[axis] = size
+                # The worker filters scene objects by a set of requested names.
+                basis["camera_count"] = len(set(args.get("cameras", []))) or None
             elif name in {"asset.export", "project.save", "scene.checkpoint", "scene.save"}:
                 basis["output_count"] = 1
         except content.ContentError as exc:
@@ -1803,6 +1811,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     value, failed = {"code": exc.code}, True
                     if exc.field:
                         value["field"] = exc.field
+                    if exc.code == "unsupported_parameter":
+                        value["message"] = "Update the client and use blender.budget before execution."
                 result = {"content": [{"type": "text", "text": encode(value)}], "isError": failed}
                 if params.get("name") == "blender.budget":
                     result["structuredContent"] = value

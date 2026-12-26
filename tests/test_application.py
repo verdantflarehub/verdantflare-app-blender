@@ -219,6 +219,59 @@ class ApplicationTests(unittest.TestCase):
         self.instances["blenderA"].update(gui_endpoint=self.instances["blenderA"]["endpoint"], gui_auth_env="BLENDER_GUI_TEST")
         self.save_config()
 
+    def test_instance_version_matches_release(self):
+        status, body = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(status, 200)
+        version = (Path(__file__).parents[1] / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(body["result"]["serverInfo"]["version"], version)
+
+    def test_budget_rejects_controls_before_dispatch(self):
+        db = self.application.store.db
+        before = db.total_changes
+        with patch.object(self.application, "worker", side_effect=AssertionError("worker called")):
+            for key in ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call",
+                        "total_budget", "points", "platform_points"):
+                for name, args in (
+                    ("session.open", {"mode": "edit", "project_id": self.project, key: None}),
+                    ("blender.budget", {"tool": "scene.get", "arguments": {key: None}}),
+                    ("blender.budget", {"tool": "scene.get", "arguments": {}, key: None}),
+                ):
+                    with self.subTest(name=name, key=key, nested=key not in args):
+                        status, body = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                 "params": {"name": name, "arguments": args}})
+                        self.assertEqual(status, 200)
+                        self.assertTrue(body["result"]["isError"])
+                        error = json.loads(body["result"]["content"][0]["text"])
+                        self.assertEqual(error["code"], "unsupported_parameter")
+                        self.assertEqual(error["field"], key)
+                        self.assertIn("update", error["message"].lower())
+        self.assertEqual(db.total_changes, before)
+
+    def test_camera_quote_matches_worker_inputs(self):
+        def estimate(**args):
+            return self.call("blender.budget", {"tool": "scene.export_camera_depth_priors", "arguments": args})
+
+        db = self.application.store.db
+        before = db.total_changes
+        with patch.object(self.application, "worker", side_effect=AssertionError("worker called")):
+            for path in ("", ".", "test", "/exports/x", "exports/../x", "exports\\x", "exports/\x00"):
+                with self.subTest(path=path):
+                    with self.assertRaises(app.Error) as exc:
+                        estimate(output_subdir=path)
+                    self.assertEqual(exc.exception.field, "arguments.output_subdir")
+            for key, size in (("width", 63), ("height", 4097)):
+                with self.subTest(key=key):
+                    with self.assertRaises(app.Error) as exc:
+                        estimate(output_subdir="exports/sample", **{key: size})
+                    self.assertEqual(exc.exception.field, "arguments." + key)
+            q = estimate(output_subdir="exports/sample", cameras=["main", "side", "main"])
+            self.assertEqual(q["basis"]["camera_count"], 2)
+            self.assertEqual((q["basis"]["width"], q["basis"]["height"]), (1280, 720))
+            self.assertIsNone(estimate(output_subdir="exports/sample")["basis"]["camera_count"])
+            self.assertIsNone(q["items"][0]["amount"])
+            self.assertNotIn("main", json.dumps(q))
+        self.assertEqual(db.total_changes, before)
+
     def test_readonly_budget(self):
         def quote(name, args, **kwargs):
             return self.call("blender.budget", {"tool": name, "arguments": args}, **kwargs)
@@ -240,7 +293,7 @@ class ApplicationTests(unittest.TestCase):
             self.assertNotIn("example.py", json.dumps(q))
             files = [{"asset_id": "exports/a.png", "project_path": "a.png"}]
             self.assertEqual(quote("project.export_assets", {"files": files})["basis"]["output_count"], 1)
-            self.assertEqual(quote("scene.export_camera_depth_priors", {"output_subdir": "test", "width": 640})["basis"]["width"], 640)
+            self.assertEqual(quote("scene.export_camera_depth_priors", {"output_subdir": "exports/test", "width": 640})["basis"]["width"], 640)
             with self.assertRaisesRegex(app.Error, "READ_ONLY"):
                 quote("script.run_project", script, subject=self.viewer)
             with self.assertRaisesRegex(app.Error, "EDITING_SESSION_INVALID"):

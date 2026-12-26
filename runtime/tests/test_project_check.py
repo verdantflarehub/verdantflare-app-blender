@@ -89,9 +89,14 @@ class ProjectCheckTests(unittest.TestCase):
             def kill(self):
                 pass
 
-        with patch.object(batch_run.subprocess, "Popen", return_value=FakeTimeoutProc()):
+        proc = FakeTimeoutProc()
+        # A synthetic PID must never reach the host process-group API.
+        with patch.object(batch_run.subprocess, "Popen", return_value=proc), patch.object(
+            batch_run, "_kill_proc_tree", return_value=True
+        ) as terminate:
             with self.assertRaisesRegex(batch_run.BatchRunError, "^BATCH_SCRIPT_TIMEOUT$"):
                 batch_run.run(req)
+            terminate.assert_called_once_with(proc)
 
         # 3. Export quota exceeded -> EXPORT_QUOTA_EXCEEDED
         temp_name = self.temp.name
@@ -106,6 +111,11 @@ class ProjectCheckTests(unittest.TestCase):
         with patch.dict(os.environ, BLENDER_EXPORT_MAX_FILES_PER_SUBDIR="3"), patch.object(
             batch_run.subprocess, "Popen", return_value=FakeQuotaProc()
         ):
-            with self.assertRaisesRegex(batch_run.BatchRunError, "^EXPORT_QUOTA_EXCEEDED$"):
+            with self.assertRaisesRegex(batch_run.BatchRunError, "^EXPORT_QUOTA_EXCEEDED$") as rejected:
                 batch_run.run(req)
-        self.assertFalse((Path(self.temp.name) / "exports" / "saw-v1").exists())
+        # Post-run quota checks report the output count and preserve the files.
+        output = Path(self.temp.name) / "exports" / "saw-v1"
+        self.assertEqual(rejected.exception.data["max_files_per_subdir"], 3)
+        self.assertEqual(rejected.exception.data["file_count"], 6)  # five files + build.log
+        for idx in range(5):
+            self.assertEqual((output / f"file_{idx}.bin").read_bytes(), b"x" * 100)

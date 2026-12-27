@@ -115,7 +115,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def reject_controls(args):
     for key in args:
-        if key.replace("_", "").lower() in {"budget", "budgetlimit", "budgetunit", "budgetpercall", "totalbudget", "priceceiling", "maxcost", "costlimit", "maxprice", "points", "platformpoints", "quoteid"}:
+        if key.replace("_", "").lower() in {"budget", "budgetlimit", "budgetunit", "budgetpercall", "totalbudget", "priceceiling", "maxcost", "costlimit", "maxprice", "points", "platformpoints", "quoteid",
+                                               "approval", "approved", "approvalid", "budgetapproved"}:
             raise Error("unsupported_parameter", field=key)
 
 

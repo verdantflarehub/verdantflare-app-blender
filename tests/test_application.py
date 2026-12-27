@@ -230,7 +230,8 @@ class ApplicationTests(unittest.TestCase):
         before = db.total_changes
         with patch.object(self.application, "worker", side_effect=AssertionError("worker called")):
             for key in ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call",
-                        "total_budget", "points", "platform_points"):
+                        "total_budget", "points", "platform_points", "budget", "quote_id",
+                        "approval", "approved", "approval_id", "budget_approved", "budgetApproved"):
                 for name, args in (
                     ("session.open", {"mode": "edit", "project_id": self.project, key: None}),
                     ("blender.budget", {"tool": "scene.get", "arguments": {key: None}}),

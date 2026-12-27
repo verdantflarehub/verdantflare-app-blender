@@ -23,6 +23,7 @@ class ContentFixture:
         self.project, self.revision = project, app.content.uuid7()
         self.denied, self.lose_commit = False, False
         self.commits, self.uploads, self.files = {}, {}, []
+        self.initial_digests = {}
         self.projects = {}
         self.write_denied_projects = set()
 
@@ -37,7 +38,9 @@ class ContentFixture:
     def upload(self, subject, org, project, write_id, path, sha256, size, mime="application/x-blender"):
         data = Path(path).read_bytes()
         assert hashlib.sha256(data).hexdigest() == sha256 and len(data) == size
-        return self.uploads.setdefault(write_id, {k: app.content.uuid7() for k in ("store_id", "artifact_id", "version_id")})
+        ref = self.uploads.setdefault(write_id, {k: app.content.uuid7() for k in ("store_id", "artifact_id", "version_id")})
+        self.initial_digests.setdefault(ref["version_id"], sha256)
+        return ref
 
     def download(self, subject, org, project, revision, file, path):
         self.downloaded_revision = revision
@@ -67,6 +70,9 @@ class ContentFixture:
             p["revision"] = app.content.uuid7()
             result = {"project_id": target, "revision_id": p["revision"], "manifest": {"files": p["files"]}}
             self.commits[value["commit_id"]] = result
+            if self.lose_commit:
+                self.lose_commit = False
+                raise app.content.ContentError("CONTENT_SERVICE_UNAVAILABLE")
             return result
         if value["expected_revision_id"] != self.revision:
             raise app.content.ContentError("REVISION_CONFLICT", 409)
@@ -792,6 +798,7 @@ class ApplicationTests(unittest.TestCase):
             )
         self.content.write_denied_projects.remove(saw_project)
 
+        self.content.lose_commit = True
         export_op = self.call(
             "project.export_assets",
             {
@@ -808,12 +815,22 @@ class ApplicationTests(unittest.TestCase):
                 ],
             },
         )
+        self.assertEqual(self.wait_save(export_op["operation_id"])["state"], "retryable")
+        first_uploads = dict(self.content.uploads)
+        first_commits = dict(self.content.commits)
+        self.assertEqual((len(first_uploads), len(first_commits)), (4, 1))
+        self.restart_application()
+        self.call("operation.get", {"operation_id": export_op["operation_id"]})
         export_row = self.wait_save(export_op["operation_id"])
+        self.assertEqual(self.content.uploads, first_uploads)
+        self.assertEqual(self.content.commits, first_commits)
         self.assertEqual(export_row["state"], "completed", export_row)
         export_res = self.call("operation.get", {"operation_id": export_op["operation_id"]})["result"]
         self.assertEqual(export_res["target_project_id"], saw_project)
         self.assertEqual(export_res["revision_id"], self.content.projects[saw_project]["revision"])
         self.assertEqual(len(export_res["files"]), 4)
+        for meta in export_res["files"]:
+            self.assertEqual(meta["sha256"], self.content.initial_digests[meta["content_ref"]["version_id"]])
         prov = export_res["provenance"]
         self.assertEqual(prov["instance_alias"], "blenderA")
         self.assertEqual(prov["batch_operation_id"], batch_op["operation_id"])

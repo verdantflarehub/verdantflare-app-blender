@@ -1439,7 +1439,19 @@ class Application:
                     "size": size,
                     "mime": mime,
                 })
-            saved_at = datetime.now(timezone.utc).isoformat()
+            prov_entry = details.get("provenance_entry")
+            prov_path = self.staging / f"{operation}-provenance.json"
+            saved_at = details.get("exported_at")
+            legacy_bytes = None
+            if not saved_at:
+                saved_at = datetime.now(timezone.utc).isoformat()
+                if prov_entry and prov_path.exists():
+                    # Older operations stored the timestamp only in the staged document.
+                    legacy_bytes = prov_path.read_bytes()
+                    previous = json.loads(legacy_bytes)
+                    if not isinstance(previous, dict) or not isinstance(previous.get("exported_at"), str):
+                        raise Error("EXPORT_ASSET_INVALID", 409)
+                    saved_at = previous["exported_at"]
             provenance = dict(details.get("provenance") or {
                 "instance_id": item["id"],
                 "instance_alias": details["alias"],
@@ -1448,7 +1460,6 @@ class Application:
             provenance["target_project_id"] = target_project
             provenance["commit_message"] = details.get("commit_message")
             provenance["exported_at"] = saved_at
-            prov_entry = details.get("provenance_entry")
             if prov_entry:
                 prov_doc = {
                     **provenance,
@@ -1465,8 +1476,15 @@ class Application:
                 }
                 prov_bytes = (json.dumps(prov_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
                 prov_digest = hashlib.sha256(prov_bytes).hexdigest()
-                prov_path = self.staging / f"{operation}-provenance.json"
-                prov_path.write_bytes(prov_bytes)
+                if legacy_bytes is not None and legacy_bytes != prov_bytes:
+                    raise Error("EXPORT_ASSET_HASH_MISMATCH", 409)
+                if not details.get("exported_at"):
+                    # Freeze the document before its write ID can reach Artifact.
+                    details["exported_at"] = saved_at
+                    with self.store.transaction() as db:
+                        db.execute("UPDATE saves SET details=? WHERE operation=?", (encode(details), operation))
+                if legacy_bytes is None:
+                    prov_path.write_bytes(prov_bytes)
                 prov_ref = self.content.upload(
                     subject, org, target_project, prov_entry["write_id"], prov_path, prov_digest, len(prov_bytes), "application/json"
                 )

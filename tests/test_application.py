@@ -240,8 +240,6 @@ class ApplicationTests(unittest.TestCase):
                         "approval", "approved", "approval_id", "budget_approved", "budgetApproved"):
                 for name, args in (
                     ("session.open", {"mode": "edit", "project_id": self.project, key: None}),
-                    ("blender.budget", {"tool": "scene.get", "arguments": {key: None}}),
-                    ("blender.budget", {"tool": "scene.get", "arguments": {}, key: None}),
                 ):
                     with self.subTest(name=name, key=key, nested=key not in args):
                         status, body = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -254,68 +252,13 @@ class ApplicationTests(unittest.TestCase):
                         self.assertIn("update", error["message"].lower())
         self.assertEqual(db.total_changes, before)
 
-    def test_camera_quote_matches_worker_inputs(self):
-        def estimate(**args):
-            return self.call("blender.budget", {"tool": "scene.export_camera_depth_priors", "arguments": args})
-
+    def test_removed_budget(self):
+        self.assertNotIn("blender.budget", [t["name"] for t in self.application.descriptors()])
         db = self.application.store.db
         before = db.total_changes
         with patch.object(self.application, "worker", side_effect=AssertionError("worker called")):
-            for path in ("", ".", "test", "/exports/x", "exports/../x", "exports\\x", "exports/\x00"):
-                with self.subTest(path=path):
-                    with self.assertRaises(app.Error) as exc:
-                        estimate(output_subdir=path)
-                    self.assertEqual(exc.exception.field, "arguments.output_subdir")
-            for key, size in (("width", 63), ("height", 4097)):
-                with self.subTest(key=key):
-                    with self.assertRaises(app.Error) as exc:
-                        estimate(output_subdir="exports/sample", **{key: size})
-                    self.assertEqual(exc.exception.field, "arguments." + key)
-            q = estimate(output_subdir="exports/sample", cameras=["main", "side", "main"])
-            self.assertEqual(q["basis"]["camera_count"], 2)
-            self.assertEqual((q["basis"]["width"], q["basis"]["height"]), (1280, 720))
-            self.assertIsNone(estimate(output_subdir="exports/sample")["basis"]["camera_count"])
-            self.assertIsNone(q["items"][0]["amount"])
-            self.assertNotIn("main", json.dumps(q))
-        self.assertEqual(db.total_changes, before)
-
-    def test_readonly_budget(self):
-        def quote(name, args, **kwargs):
-            return self.call("blender.budget", {"tool": name, "arguments": args}, **kwargs)
-
-        self.content.files = [{"path": "blender/scripts/example.py"}]
-        db = self.application.store.db
-        before = db.total_changes
-        with patch.object(self.application, "worker", side_effect=AssertionError("worker called")):
-            status, response = self.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "blender.budget", "arguments": {"tool": "scene.get", "arguments": {}}}})
-            self.assertEqual(status, 200)
-            self.assertEqual(response["result"]["structuredContent"]["tool"], "scene.get")
-            self.assertEqual(quote("session.open", {"project_id": self.project, "mode": "edit"})["status"], "unknown")
-            self.assertIsNone(quote("scene.get", {})["points"])
-            script = {"script_path": "blender/scripts/example.py", "output_subdir": "sample"}
-            q = quote("script.run_project", script)
-            self.assertEqual(q["status"], "unknown")
-            self.assertIsNone(q["items"][0]["amount"])
-            self.assertNotIn("example.py", json.dumps(q))
-            files = [{"asset_id": "exports/a.png", "project_path": "a.png"}]
-            self.assertEqual(quote("project.export_assets", {"files": files})["basis"]["output_count"], 1)
-            self.assertEqual(quote("scene.export_camera_depth_priors", {"output_subdir": "exports/test", "width": 640})["basis"]["width"], 640)
-            with self.assertRaisesRegex(app.Error, "READ_ONLY"):
-                quote("script.run_project", script, subject=self.viewer)
-            with self.assertRaisesRegex(app.Error, "EDITING_SESSION_INVALID"):
-                quote("scene.get", {"editing_session_id": "other"})
-            with self.assertRaisesRegex(app.Error, "unsupported_parameter"):
-                self.call("session.open", {"budget_limit": None})
-            with self.assertRaisesRegex(app.Error, "unsupported_parameter"):
-                quote("scene.get", {"price_ceiling": 1})
-            with self.assertRaisesRegex(app.Error, "tool_not_found"):
-                quote("blender.budget", {})
-            with self.assertRaisesRegex(app.Error, "invalid_argument"):
-                quote("project.export_assets", {"files": []})
-            self.content.write_denied_projects.add(self.project)
-            with self.assertRaisesRegex(app.Error, "PERMISSION_DENIED"):
-                quote("project.export_assets", {"files": files})
+            with self.assertRaisesRegex(app.Error, "INVALID_TOOL_ARGUMENTS"):
+                self.call("blender.budget", {"tool": "scene.get", "arguments": {}})
         self.assertEqual(db.total_changes, before)
 
     def test_instance_management_is_read_only_and_defaults_unknown_resources(self):

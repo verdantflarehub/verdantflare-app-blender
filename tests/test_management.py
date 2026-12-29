@@ -246,6 +246,48 @@ class ManagementTests(unittest.TestCase):
         self.restart()
         self.assertEqual(self.application.instances()[alias]['_directory']['state'], 'stopped')
 
+    def test_first_exit_requires_single_writeback_and_bound_terminal(self):
+        alias, request, started = self.start_ready()
+        self.tick(); self.tick()
+        self.restart()
+        manager = self.application.management
+        item = self.application.instances()[alias]
+        manager.observe_enabled = True
+        driver = self.start_driver
+        def failed(req):
+            self.start_phase = 'launching'
+            reply = driver(req)
+            reply.pop('worker_token')
+            reply.update(status='failed', phase='failed', error_code='WORKER_EXITED')
+            return reply
+        self.start_driver = failed
+        manager.writeback = {item['id'], 'another'}
+        self.tick()
+        manager.writeback = {item['id']}
+        for extra in ({'proof':{}}, {'source_recovery':{}}, {'error_code':'UNKNOWN'}):
+            self.start_driver = lambda req: {**failed(req), **extra}
+            self.tick()
+        self.assertEqual(self.application.instances()[alias]['_directory']['state'], 'starting')
+        def revoke(req):
+            result = failed(req)
+            self.manager = False
+            return result
+        self.start_driver = revoke
+        self.tick()
+        self.manager = True
+        self.assertEqual(self.application.instances()[alias]['_directory']['state'], 'starting')
+        self.start_driver = failed
+        self.tick(); self.tick()
+        final = self.application.instances()[alias]
+        self.assertEqual(final['_directory']['state'], 'failed')
+        self.assertEqual(final['_directory']['evidence'], {'code':'WORKER_EXITED'})
+        self.assertEqual(final['runtime_binding'], item['runtime_binding'])
+        self.assertEqual(final['execution_binding']['worker']['pod_uid'], self.start_pod)
+        self.assertNotIn('endpoint', final)
+        replay = manager.start_instance(self.subject, self.org, alias, request)
+        self.assertEqual(replay['operation_id'], started['operation_id'])
+        self.assertEqual(replay['instance_state'], 'failed')
+
     def test_start_persistent_recovery_and_loaded_proof_only(self):
         alias, request, started = self.start_ready()
         self.tick(); self.tick()

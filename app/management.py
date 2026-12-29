@@ -451,16 +451,34 @@ class Coordinator:
                            station_id=payload['station_id'], organization_id=org, user_id=subject,
                            project_id=item['project_id'], instance_id=item['id'], profile_id=payload['profile_id'])
             result = self.app.content.request(subject, org, 'POST', '/runtime/instances/start', request)
-            if (result.get('operation_id') != command['id'] or result.get('instance_id') != item['id']
-                    or result.get('status') not in {'running','succeeded'} or result.get('phase') not in {'accepted','launching','loading','recovering','running'}
+            if (not isinstance(result, dict) or result.get('operation_id') != command['id']
+                    or result.get('instance_id') != item['id']):
+                raise ManagementError('RUNTIME_RESPONSE_INVALID', 502)
+            failed = result.get('status') == 'failed'
+            if failed:
+                if (set(result) != {'operation_id','instance_id','workspace','worker','status','phase','error_code'}
+                        or result.get('phase') != 'failed' or result.get('error_code') != 'WORKER_EXITED'
+                        or not isinstance(result.get('worker'), dict) or result['worker'].get('pod_ready') is not False):
+                    raise ManagementError('RUNTIME_RESPONSE_INVALID', 502)
+            elif ('error_code' in result or result.get('status') not in ('running','succeeded')
+                    or result.get('phase') not in ('accepted','launching','loading','recovering','running')
                     or (result['status'] == 'succeeded') != (result['phase'] == 'running')):
                 raise ManagementError('RUNTIME_RESPONSE_INVALID', 502)
             if not isinstance(payload['workspace'], dict) or result.get('workspace') != payload['workspace']:
                 raise ManagementError('WORKSPACE_BINDING_CONFLICT', 409)
             binding = self.start_binding(request, result, item.get('execution_binding'), payload.get('recover_execution') is True)
+            if failed:
+                self.verify_first_exit(command, item, payload)
+                if self.options(subject, org)['station_id'] != payload['station_id']:
+                    raise ManagementError('WORKSPACE_BINDING_CONFLICT', 409)
+                self.app.content.open(subject, org, item['project_id'], require_write=True)
             _, current = self.authorize(command)
             if current['_directory']['version'] != version:
                 raise ManagementError('OPERATION_CONFLICT', 409)
+            if failed:
+                self.app.directory.advance(command['id'], version, 'failed', {'code':'WORKER_EXITED'},
+                                           'failed', binding=binding)
+                return
             if result['status'] == 'succeeded':
                 self.app.content.open(subject, org, item['project_id'], require_write=True)
             self.app.directory.advance(command['id'], version, result['phase'], {},
@@ -468,6 +486,28 @@ class Coordinator:
         except self.errors as exc:
             code = getattr(exc, 'code', '')
             self.app.directory.advance(command['id'], version, command['phase'], {'code': code if code in CODES else 'MANAGEMENT_UNAVAILABLE'})
+
+    def verify_first_exit(self, command, item, payload):
+        previous = item.get('execution_binding')
+        if (not self.observe_enabled or self.writeback != {item['id']}
+                or command['action'] != 'start' or command['state'] != 'running'
+                or item['_directory']['state'] != 'starting' or 'recover_execution' in payload
+                or previous and (previous.get('start_operation_id') != command['id']
+                                 or 'proof' in previous or 'source_recovery' in previous)):
+            raise ManagementError('WORKSPACE_BINDING_CONFLICT', 409)
+        with self.app.store.transaction() as db:
+            other = db.execute("SELECT 1 FROM instance_commands WHERE instance=? AND action!='create' AND id!=?",
+                               (item['id'], command['id'])).fetchone()
+        created = self.app.directory.last_command(item['id'], 'create')
+        if (other or not created or created['state'] != 'completed'
+                or created['id'] != payload['create_operation_id']):
+            raise ManagementError('WORKSPACE_BINDING_CONFLICT', 409)
+        original = json.loads(created['input'])
+        source = {'source_revision_id': original['request']['source_revision_id'],
+                  'sha256': original['source_sha256'], 'size': original['source_size'], 'empty': original['file'] is None}
+        if (payload['source'] != source or original['station_id'] != payload['station_id']
+                or original['request']['profile_id'] != payload['profile_id']):
+            raise ManagementError('WORKSPACE_BINDING_CONFLICT', 409)
 
     def start_binding(self, request, result, previous, allow_source_recovery=False):
         worker, proof = result.get('worker'), result.get('proof')
